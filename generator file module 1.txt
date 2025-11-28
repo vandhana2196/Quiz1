@@ -1,0 +1,199 @@
+Multi call AI
+
+
+import json
+import os
+from pathlib import Path
+
+from typing import List, Dict
+from config.db import get_connection
+from database.queries import SELECT_SKILLS_FOR_RESUME, INSERT_QUIZ_ITEM
+from config.gemini_client import generate_content
+from quiz_generator.utils import unique_questions, normalize_text
+from quiz_generator.validation import validate_parsed_questions, InvalidGeminiResponse
+from pathlib import Path
+
+# Always locate project root
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROMPT_PATH = os.path.join(BASE_DIR, "input_files", "prompt.txt")
+
+
+def read_prompt() -> str:
+    with open(PROMPT_PATH, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+def get_skills(resume_id: int) -> List[str]:
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT DATABASE()")
+        print("Connected to DB:", cur.fetchone())
+        cur.execute("SHOW TABLES")
+        print("Python sees tables:", cur.fetchall())
+        cur.execute(SELECT_SKILLS_FOR_RESUME, (resume_id,))
+        rows = cur.fetchall()
+        return [r[0] for r in rows]
+    finally:
+        conn.close()
+def get_existing_questions(resume_id: int, skill: str):
+    """
+    Fetch previously generated questions for this candidate + skill.
+    Return a Python set for fast lookup.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT question FROM quiz_output WHERE resume_id=%s AND skill=%s",
+            (resume_id, skill)
+        )
+        rows = cur.fetchall()
+        return {row[0].strip().lower() for row in rows}
+    finally:
+        conn.close()
+
+def call_gemini_for_skill(skill: str, num_questions: int, difficulty: str, old_questions: set) -> List[Dict]:
+    """
+    Build the prompt (base prompt + skill + overrides) and call Gemini.
+    Parse and return list of question dicts.
+    """
+    base_prompt = read_prompt()
+
+    # Convert previous questions list to bullet points
+    if old_questions:
+        avoid_block = "\n".join(f"- {q}" for q in old_questions)
+    else:
+        avoid_block = "None"
+
+    appended = f"""
+        Skill: {skill}
+        Number of questions: {num_questions}
+        Difficulty: {difficulty}
+
+        Avoid these previously asked questions:
+        {avoid_block}
+
+        Return only a JSON array of question objects as described.
+        DO NOT add explanations, comments, or code fences.
+    """
+
+    full_prompt = base_prompt + appended
+
+    raw = generate_content(full_prompt)
+    print("\n\n======= RAW GEMINI OUTPUT =======\n")
+    print(raw)
+    print("=================================\n\n")
+
+    # Try direct JSON load
+    try:
+        parsed = json.loads(raw)
+    except:
+        import re
+        match = re.search(r"(\[.*\])", raw, re.S)
+        if not match:
+            raise InvalidGeminiResponse("No JSON array found in Gemini response.")
+        try:
+            parsed = json.loads(match.group(1))
+        except Exception as e:
+            raise InvalidGeminiResponse(f"Failed to parse JSON from Gemini output: {e}")
+
+    # ----------------------------------------------------
+    # NORMALIZE OPTION KEYS (THIS FIXES YOUR ERROR)
+    # ----------------------------------------------------
+    for q in parsed:
+        options = q.get("options", {})
+
+        normalized = {}
+
+        for key, value in options.items():
+            k = key.strip().lower()
+
+            if k in ["a", "option_a", "(a)", "1"]:
+                normalized["a"] = normalize_text(value)
+            elif k in ["b", "option_b", "(b)", "2"]:
+                normalized["b"] = normalize_text(value)
+            elif k in ["c", "option_c", "(c)", "3"]:
+                normalized["c"] = normalize_text(value)
+            elif k in ["d", "option_d", "(d)", "4"]:
+                normalized["d"] = normalize_text(value)
+
+        # Ensure all keys exist
+        for letter in ["a", "b", "c", "d"]:
+            if letter not in normalized:
+                normalized[letter] = f"Option {letter.upper()}"
+
+        q["options"] = normalized
+
+        # Normalize correct answer
+        ca = q.get("correct_answer", "").strip().lower()
+        if ")" in ca:
+            ca = ca.split(")")[0].strip()
+        q["correct_answer"] = ca
+
+        # Normalize question text
+        q["question"] = normalize_text(q["question"])
+
+    # ----------------------------------------------------
+
+    # Validate after normalization
+    validate_parsed_questions(parsed, num_questions)
+
+    # Remove duplicates
+    final_list = []
+    for q in parsed:
+        cleaned_q = q["question"].strip().lower()
+        if cleaned_q not in old_questions:
+            final_list.append(q)
+
+    if len(final_list) != num_questions:
+        raise InvalidGeminiResponse("Not enough unique questions generated — duplicates found.")
+
+    return final_list
+
+
+
+def insert_quiz_items(resume_id, skill, questions, difficulty, attempt_id):
+
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for q in questions:
+            opts = q["options"]
+            params = (
+                resume_id,
+                skill,
+                q["question"],
+                opts["a"],
+                opts["b"],
+                opts["c"],
+                opts["d"],
+                q["correct_answer"],
+                difficulty,
+                attempt_id
+            )
+            cur.execute(INSERT_QUIZ_ITEM, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+def generate_quiz_for_resume(resume_id, num_questions, difficulty, attempt_id):
+
+    skills = get_skills(resume_id)
+    if not skills:
+        raise ValueError(f"No skills found for resume_id={resume_id}")
+
+    for skill in skills:
+        print(f"Generating quiz for skill: {skill}")
+
+        # NEW: fetch older questions to avoid duplicates
+        old_questions = get_existing_questions(resume_id, skill)
+
+        # pass old questions to Gemini call
+        questions = call_gemini_for_skill(skill, num_questions, difficulty, old_questions)
+
+        insert_quiz_items(resume_id, skill, questions, difficulty, attempt_id)
+        print(f"Inserted {len(questions)} questions for skill {skill}")
+
+
